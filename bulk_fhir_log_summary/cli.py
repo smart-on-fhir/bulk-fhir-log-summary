@@ -42,6 +42,17 @@ def set_single_value(run: BulkRun, key: str, row: dict) -> None:
         setattr(run, key, row)
 
 
+# An export can be resumed after the client stopped (bulk-data-client --status). Since v1.4.0, the client logs the
+# resumed run with the same exportId as the original one (without another kickoff), so these events can show up again.
+def set_first_value(run: BulkRun, key: str, row: dict) -> None:
+    if not getattr(run, key):
+        setattr(run, key, row)
+
+
+def set_last_value(run: BulkRun, key: str, row: dict) -> None:
+    setattr(run, key, row)
+
+
 def parse_log_row(row: dict, run: Optional[BulkRun]) -> BulkRun:
     export_id = row["exportId"]
     if run is None:
@@ -55,7 +66,7 @@ def parse_log_row(row: dict, run: Optional[BulkRun]) -> BulkRun:
     if event_id == "kickoff":
         set_single_value(run, "kickoff", row)
     elif event_id == "status_complete":
-        set_single_value(run, "status_complete", row)
+        set_first_value(run, "status_complete", row)
     elif event_id == "download_request":
         url = row["eventDetail"]["fileUrl"]
         run.downloads[url] = BulkDownload(row)
@@ -72,16 +83,13 @@ def parse_log_row(row: dict, run: Optional[BulkRun]) -> BulkRun:
         else:
             set_single_value(run.downloads[url], "error", row)
     elif event_id == "export_complete":
-        set_single_value(run, "export_complete", row)
-    elif event_id in {
-        "manifest_complete",
-        "status_error",
-        "status_page_complete",
-        "status_progress",
-    }:
-        pass  # ignore these for now
+        # The last run that completed has downloaded all the files, and its end is the end of the export
+        set_last_value(run, "export_complete", row)
     else:
-        run.parse_error = f"Unknown event ID {event_id}"
+        # Ignore other events, like manifest_complete, status_error, status_page_complete, status_progress, and
+        # client_error (a client error does not have to mean the export failed: the client may have failed after it,
+        # or have been stopped and resumed). Also ignore events added in newer client versions.
+        pass
 
     return run
 
