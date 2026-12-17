@@ -10,6 +10,13 @@ and present stats in a human readable way.
 1. Clone this repo.
 2. Run `pip install -e .`
 
+## Development
+
+```
+pip install -e '.[dev]'
+pytest
+```
+
 ## Usage
 
 - `bulk-fhir-log-summary example.ndjson`

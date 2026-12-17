@@ -33,13 +33,31 @@ class BulkRun:
         self.export_complete = None
 
         self.parse_error = None
+        self.unknown_events = set()
 
 
-def set_single_value(run: BulkRun, key: str, row: dict) -> None:
-    if getattr(run, key):
-        run.parse_error = f"Two {key} events"
-    else:
-        setattr(run, key, row)
+# Events we know about but don't need for the summary
+IGNORED_EVENTS = {
+    "client_error",  # doesn't have to mean the export failed: the client may have been stopped and resumed
+    "manifest_complete",
+    "status_error",
+    "status_page_complete",
+    "status_progress",
+}
+
+
+def set_single_value(obj, key: str, row: dict, *, keep_first: bool = False) -> None:
+    """
+    Sets an event that should only happen once.
+
+    If it happens again, that's a parse error, unless keep_first is set: then the first one is kept and the others are
+    ignored. Use keep_first for events that can repeat when an export is resumed. Since bulk-data-client v1.4.0, an
+    export resumed with --status is logged under the exportId of the original run (without another kickoff).
+    """
+    if not getattr(obj, key):
+        setattr(obj, key, row)
+    elif not keep_first:
+        obj.parse_error = f"Two {key} events"
 
 
 def parse_log_row(row: dict, run: Optional[BulkRun]) -> BulkRun:
@@ -55,33 +73,29 @@ def parse_log_row(row: dict, run: Optional[BulkRun]) -> BulkRun:
     if event_id == "kickoff":
         set_single_value(run, "kickoff", row)
     elif event_id == "status_complete":
-        set_single_value(run, "status_complete", row)
+        # Repeats when a resumed run checks the status again. The first one is when the server finished.
+        set_single_value(run, "status_complete", row, keep_first=True)
     elif event_id == "download_request":
         url = row["eventDetail"]["fileUrl"]
-        run.downloads[url] = BulkDownload(row)
-    elif event_id == "download_complete":
+        # A resumed run downloads all the files again. Keep the first finished download of each file, so that a
+        # resumed run that gets interrupted doesn't replace it with an unfinished one.
+        if url not in run.downloads or not run.downloads[url].complete:
+            run.downloads[url] = BulkDownload(row)
+    elif event_id in {"download_complete", "download_error"}:
         url = row["eventDetail"]["fileUrl"]
+        key = "complete" if event_id == "download_complete" else "error"
         if url not in run.downloads:
             run.parse_error = "Missing download request"
         else:
-            set_single_value(run.downloads[url], "complete", row)
-    elif event_id == "download_error":
-        url = row["eventDetail"]["fileUrl"]
-        if url not in run.downloads:
-            run.parse_error = "Missing download request"
-        else:
-            set_single_value(run.downloads[url], "error", row)
+            set_single_value(run.downloads[url], key, row, keep_first=True)
     elif event_id == "export_complete":
-        set_single_value(run, "export_complete", row)
-    elif event_id in {
-        "manifest_complete",
-        "status_error",
-        "status_page_complete",
-        "status_progress",
-    }:
-        pass  # ignore these for now
-    else:
-        run.parse_error = f"Unknown event ID {event_id}"
+        # Only repeats if an export that was already complete is resumed again (e.g. the client was stopped at its
+        # "remove the export from the server?" prompt, after logging export_complete). The first one is when the
+        # export was really done.
+        set_single_value(run, "export_complete", row, keep_first=True)
+    elif event_id not in IGNORED_EVENTS:
+        # Maybe from a newer client version. Ignore it rather than reject the whole export, but tell the user.
+        run.unknown_events.add(event_id)
 
     return run
 
@@ -184,7 +198,7 @@ def collate_run(run: BulkRun) -> Optional[RunStats]:
         # Count patients for a time/patient stat
         stats.patient_count = count_patients(run)
 
-    error_files = [x for x in run.downloads.values() if x.request["eventDetail"]["itemType"] == "error"]
+    error_files = [x for x in run.downloads.values() if x.request["eventDetail"]["itemType"] == "error" and x.complete]
     stats.errors = sum(x.complete["eventDetail"]["resourceCount"] for x in error_files)
 
     return stats
@@ -309,6 +323,10 @@ def main_cli() -> None:
 
     args = parser.parse_args()
     runs = parse_log_files(args.log_files)
+
+    unknown_events = set().union(*(run.unknown_events for run in runs))
+    if unknown_events:
+        print(f"Ignored unknown log events: {', '.join(sorted(unknown_events))}", file=sys.stderr)
 
     stats = list(filter(None, map(collate_run, runs)))
 
